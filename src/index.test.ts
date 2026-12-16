@@ -78,9 +78,15 @@ describe("CutPro", () => {
 	});
 
 	it("quotes, then creates with the quoted credits", async () => {
-		const { fetcher, sent } = mockFetch([[200, QUOTE], [201, generation("processing")]]);
+		const { fetcher, sent } = mockFetch([
+			[200, QUOTE],
+			[201, generation("processing")],
+		]);
 		const client = new CutPro({ apiKey: "key", fetch: fetcher });
-		await client.generations.create({ model: "bytedance/seedance-2.5", prompt: "a dog surfing", seconds: 5, webhook_url: "https://app.example/hook" }, { idempotencyKey: "abc" });
+		await client.generations.create(
+			{ model: "bytedance/seedance-2.5", prompt: "a dog surfing", seconds: 5, webhook_url: "https://app.example/hook" },
+			{ idempotencyKey: "abc" },
+		);
 		expect(sent[0]?.url.pathname).toBe("/api/v1/generations/quote");
 		expect(JSON.parse(String(sent[0]?.body))).toEqual({ model: "bytedance/seedance-2.5", prompt: "a dog surfing", seconds: 5 });
 		expect(sent[1]?.url.pathname).toBe("/api/v1/generations");
@@ -102,7 +108,11 @@ describe("CutPro", () => {
 	});
 
 	it("generate holds the create, then long-polls until ready", async () => {
-		const { fetcher, sent } = mockFetch([[200, QUOTE], [201, generation("processing")], [200, generation("ready")]]);
+		const { fetcher, sent } = mockFetch([
+			[200, QUOTE],
+			[201, generation("processing")],
+			[200, generation("ready")],
+		]);
 		const result = await new CutPro({ apiKey: "key", fetch: fetcher }).generations.generate({ model: "bytedance/seedance-2.5", prompt: "x" }, { intervalMs: 0 });
 		expect(sent[1]?.url.searchParams.get("wait")).toBe("60");
 		expect(sent[2]?.url.pathname).toBe("/api/v1/generations/741");
@@ -111,7 +121,10 @@ describe("CutPro", () => {
 	});
 
 	it("generate throws the error_code of a failed generation", async () => {
-		const { fetcher } = mockFetch([[200, QUOTE], [201, generation("failed", { error_code: "SAFETY_BLOCKED" })]]);
+		const { fetcher } = mockFetch([
+			[200, QUOTE],
+			[201, generation("failed", { error_code: "SAFETY_BLOCKED" })],
+		]);
 		const error = await new CutPro({ apiKey: "key", fetch: fetcher }).generations.generate({ prompt: "x" }).catch((caught) => caught);
 		expect(error).toMatchObject({ code: "SAFETY_BLOCKED", status: 0, extra: { id: "741" } });
 	});
@@ -124,7 +137,10 @@ describe("CutPro", () => {
 	});
 
 	it("uploads a file as multipart and a link as JSON", async () => {
-		const { fetcher, sent } = mockFetch([[201, { id: "1", kind: "image", seconds: null }], [201, { id: "2", kind: "image", seconds: null }]]);
+		const { fetcher, sent } = mockFetch([
+			[201, { id: "1", kind: "image", seconds: null }],
+			[201, { id: "2", kind: "image", seconds: null }],
+		]);
 		const client = new CutPro({ apiKey: "key", workspaceId: "ws", fetch: fetcher });
 		await client.media.upload(new Blob(["x"], { type: "image/png" }), { filename: "a.png" });
 		await client.media.upload({ url: "https://img.example/a.png" });
@@ -156,7 +172,10 @@ describe("security", () => {
 	});
 
 	it("retries a 503 and sends the same idempotency key", async () => {
-		const { fetcher, sent } = mockFetch([[503, {}], [201, generation("processing")]]);
+		const { fetcher, sent } = mockFetch([
+			[503, {}],
+			[201, generation("processing")],
+		]);
 		const cutpro = new CutPro({ apiKey: "k", fetch: fetcher });
 		await cutpro.generations.create({ model: "bytedance/seedance-2.5", prompt: "x", credits: 45 });
 		expect(sent).toHaveLength(2);
@@ -170,7 +189,11 @@ describe("proxy", () => {
 
 	it("forwards an allowed call with the server key and drops the browser's headers", async () => {
 		const { fetcher, sent } = upstream([[200, { credits: 45 }]]);
-		const request = new Request("https://app.example.com/api/cutpro/generations/quote", { method: "POST", headers: { "Content-Type": "application/json", Cookie: "session=1", "X-Api-Key": "stolen" }, body: "{}" });
+		const request = new Request("https://app.example.com/api/cutpro/generations/quote", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: "session=1", "X-Api-Key": "stolen" },
+			body: "{}",
+		});
 		const response = await proxy(request, { apiKey: "server-key", prefix: "/api/cutpro", fetch: fetcher });
 		expect(response.status).toBe(200);
 		expect(sent[0]?.url.href).toBe("https://api.cut.pro/api/v1/generations/quote");

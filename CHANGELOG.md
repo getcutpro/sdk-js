@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12-16)
+
+- No user-facing changes: this release only reformats the README model table and the code, with the same behavior as 0.3.0.
+
 ## 0.3.0 (2026-11-24)
 
 - Removed the `lowest` field from the `PublicPrice` type. Code that reads `price.lowest` will no longer compile. To find the cheapest option, compare the prices yourself.
