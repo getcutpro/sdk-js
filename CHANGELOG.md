@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 (2026-12-31)
+
+- **Breaking:** `GenerationKind` now includes `"story"`, `"videoedit"` and the rest of the public contract through generated types, and `GenerationErrorCode` adds `INPUT_UNSUPPORTED` and `SCRIPT_FAILED`, so exhaustive `switch` statements or `Record<GenerationErrorCode, …>` maps need the new cases.
+- Added the `WebhookEvent` type, listing the webhook events for connections, posts, generations, submissions, renders and broadcast clips.
+- Added the `ModelUnit` type for the units used in `ModelPricing.unit`.
+
 ## 0.3.2 (2026-12-31)
 
 - `verifyWebhook` now accepts a `CutPro-Signature` header with more than one `v1` signature and passes if any of them matches your secret, so webhooks keep verifying while you swap a rotated secret.

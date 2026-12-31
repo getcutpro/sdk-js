@@ -1,3 +1,5 @@
+import type { AspectRatio, GenerationErrorCode, GenerationKind, GenerationMode, GenerationStatus, ModelEndpoint, ModelKind, ModelUnit, Preset } from "./contract.js";
+
 const API_ORIGIN = "https://api.cut.pro";
 const API_PATH = "/api/v1";
 const PRICES_PATH = "/public/generations/models";
@@ -11,7 +13,7 @@ const RETRY_BASE_MS = 500;
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Keep uploads server-side because the proxy only forwards JSON.
 const MAX_PROXY_BODY_BYTES = 1024 * 1024;
-const USER_AGENT = "cutpro-js/0.3.2";
+const USER_AGENT = "cutpro-js/0.4.0";
 // Keep browser forwarding limited to model discovery and generation calls.
 const PROXIED: readonly [string, RegExp][] = [
 	["GET", /^\/models(\/featured)?$/],
@@ -327,12 +329,8 @@ export async function proxy(request: Request, options: ProxyOptions = {}): Promi
 	});
 }
 
-export type GenerationKind = "image" | "video" | "speech" | "music" | "audio" | "avatar" | "model3d" | "tool" | "videoedit" | "story";
-export type ModelKind = GenerationKind | "text" | "embedding";
-export type ModelEndpoint = "generations" | "chat_completions" | "embeddings";
-export type GenerationMode = "text" | "image" | "frames" | "references" | "edit" | "control";
-export type AspectRatio = "21:9" | "16:9" | "3:2" | "4:3" | "5:4" | "1:1" | "4:5" | "3:4" | "2:3" | "9:16";
-export type Preset = "fast" | "balanced" | "best";
+export type * from "./contract.js";
+
 export type OptionValue = string | number | boolean | string[];
 
 export interface GenerationRequest {
@@ -385,20 +383,6 @@ export interface Quote {
 	/** Fields that will not go as sent, such as `seconds` moved to the nearest the model draws. */
 	warnings: string[];
 }
-
-export type GenerationStatus = "processing" | "ready" | "failed";
-
-export type GenerationErrorCode =
-	| "MEDIA_REJECTED"
-	| "COPYRIGHT_BLOCKED"
-	| "REAL_FACES_BLOCKED"
-	| "SAFETY_BLOCKED"
-	| "MEDIA_FAILED"
-	| "MEDIA_UNAVAILABLE"
-	| "INSUFFICIENT_CREDITS"
-	| "TIMEOUT"
-	| "OUTPUT_CHECK_FAILED"
-	| "TARGET_NOT_A_PERSON";
 
 export interface GenerationOutput {
 	image_id: string | null;
@@ -461,7 +445,7 @@ export interface ModelFilter {
 }
 
 export interface ModelPricing {
-	unit: "image" | "second" | "minute" | "1k_characters" | "run" | "megapixel" | "1m_input_tokens" | "1m_output_tokens" | "1m_tokens";
+	unit: ModelUnit;
 	credits: number;
 	mode: GenerationMode | null;
 	resolution: string | null;
