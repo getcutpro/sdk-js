@@ -11,7 +11,7 @@ const RETRY_BASE_MS = 500;
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Keep uploads server-side because the proxy only forwards JSON.
 const MAX_PROXY_BODY_BYTES = 1024 * 1024;
-const USER_AGENT = "cutpro-js/0.3.1";
+const USER_AGENT = "cutpro-js/0.3.2";
 // Keep browser forwarding limited to model discovery and generation calls.
 const PROXIED: readonly [string, RegExp][] = [
 	["GET", /^\/models(\/featured)?$/],
@@ -284,17 +284,21 @@ const WEBHOOK_TOLERANCE_SECONDS = 300;
 
 /** True when `CutPro-Signature` signs this exact raw body with your secret and is under five minutes old. Pass the body before any `JSON.parse`. */
 export async function verifyWebhook(rawBody: string, signature: string | null, secret: string, toleranceSeconds = WEBHOOK_TOLERANCE_SECONDS): Promise<boolean> {
-	const parts = new Map((signature ?? "").split(",").map((part) => [part.slice(0, part.indexOf("=")), part.slice(part.indexOf("=") + 1)]));
-	const t = Number(parts.get("t"));
-	const v1 = parts.get("v1") ?? "";
-	if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > toleranceSeconds || !/^[0-9a-f]{64}$/.test(v1)) return false;
+	const parts = (signature ?? "").split(",").map((part) => ({ name: part.slice(0, part.indexOf("=")), value: part.slice(part.indexOf("=") + 1) }));
+	const t = Number(parts.find((part) => part.name === "t")?.value);
+	// After a secret is rotated, both sign for a day.
+	const candidates = parts.flatMap((part) => (part.name === "v1" && /^[0-9a-f]{64}$/.test(part.value) ? [part.value] : []));
+	if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > toleranceSeconds || candidates.length === 0) return false;
 	const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 	const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${rawBody}`)));
 	const expected = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 	// Compare every character to avoid leaking the signature mismatch position.
-	let difference = 0;
-	for (let index = 0; index < expected.length; index++) difference |= expected.charCodeAt(index) ^ v1.charCodeAt(index);
-	return difference === 0;
+	const matches = candidates.map((candidate) => {
+		let difference = 0;
+		for (let index = 0; index < expected.length; index++) difference |= expected.charCodeAt(index) ^ candidate.charCodeAt(index);
+		return difference === 0;
+	});
+	return matches.includes(true);
 }
 
 /** Server route for forwarding allowlisted browser requests without exposing the API key. */

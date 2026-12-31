@@ -225,6 +225,14 @@ describe("verifyWebhook", () => {
 		expect(await verifyWebhook(body, sign(Math.floor(Date.now() / 1000)), secret)).toBe(true);
 	});
 
+	it("accepts either signature while a rotated secret is being swapped", async () => {
+		const t = Math.floor(Date.now() / 1000);
+		const other = "0".repeat(64);
+		expect(await verifyWebhook(body, `${sign(t)},v1=${other}`, secret)).toBe(true);
+		expect(await verifyWebhook(body, `t=${t},v1=${other},${sign(t).split(",")[1]}`, secret)).toBe(true);
+		expect(await verifyWebhook(body, `t=${t},v1=${other},v1=${other}`, secret)).toBe(false);
+	});
+
 	it("refuses a changed body, an old timestamp and a missing header", async () => {
 		const now = Math.floor(Date.now() / 1000);
 		expect(await verifyWebhook(`${body} `, sign(now), secret)).toBe(false);

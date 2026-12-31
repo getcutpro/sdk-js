@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 (2026-12-31)
+
+- `verifyWebhook` now accepts a `CutPro-Signature` header with more than one `v1` signature and passes if any of them matches your secret, so webhooks keep verifying while you swap a rotated secret.
+
 ## 0.3.1 (2026-12-16)
 
 - No user-facing changes: this release only reformats the README model table and the code, with the same behavior as 0.3.0.
