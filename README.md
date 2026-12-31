@@ -4,7 +4,9 @@
 
 One API key for video, image and voice models: Seedance 2.5, Wan 3, Kling O3, Veo 3.1, Gemini Omni Flash, Nano Banana Pro, Seedream 5, Qwen Image, GPT Image, Grok Imagine, MiniMax and Gemini TTS voices. Priced per second of video, per image or per 1,000 characters of voice, in reais and dollars: see the [live price list](https://cut.pro/en/models). Pay with Pix or card; companies get an invoice.
 
-Typed, zero dependencies, 8 KB, one ES module on native `fetch` and Web Crypto. Built and tested with Bun; runs on Bun, Node 20.3+, Deno, Cloudflare Workers, Vercel Edge and in the browser through your own server.
+The same key runs the rest of Cut.Pro: clips from long videos and lives, renders, posts to social networks, analytics and more, [one typed method per route](#the-whole-api).
+
+Typed, zero dependencies, 7 KB minified and gzipped, one ES module on native `fetch` and Web Crypto. It comes with a [command line](#command-line) that has every route too. Built and tested with Bun; runs on Bun, Node 20.3+, Deno, Cloudflare Workers, Vercel Edge and in the browser through your own server.
 
 ```bash
 bun add @cutpro/sdk
@@ -111,6 +113,68 @@ const prices = await new CutPro().models.prices();
 
 The full catalog (every image, video and voice model, plus music, sound, avatars and 3D) is in `models.list()` and at [cut.pro/en/models](https://cut.pro/en/models). Prices change: read them from the API, never hard-code them.
 
+## The whole API
+
+`cutpro.api` has one method per route, named after its operation in the [API reference](https://cut.pro/docs/reference). Path, query and body go in one object, with the names the reference uses, and the answer is typed.
+
+```ts
+const video = await cutpro.api.analyzeVideo({ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
+console.log(`${video.credits_cost} credits`); // show the price and wait for a yes
+
+const submission = await cutpro.api.createSubmission({ videoId: video.id });
+
+// Once the `submission.completed` webhook arrives, or getSubmission() says `completed`:
+const { clips } = await cutpro.api.listClips({ videoId: video.id, submissionId: submission.id, sort: "rating", limit: 5 });
+
+const dropped = await cutpro.api.listConnections({ status: "disconnected" });
+await cutpro.api.deleteRenders({ render_ids: ["132845352971669504"] });
+```
+
+- Types are exported as `ListClipsParams` and `ListClipsResult`, one pair per method.
+- A `POST` here is never retried, so it never posts or charges twice.
+- Server only: `proxy()` does not forward these routes.
+- A route newer than your version still works: `cutpro.call("GET", "/videos/{videoId}", { videoId })`.
+
+## Chat and embeddings
+
+```ts
+const messages = [{ role: "user", content: "Write three titles for a video about coffee." }];
+const answer = await cutpro.api.createChatCompletion({ model: "deepseek/deepseek-v4.1-flash", messages });
+console.log(answer.choices[0]?.message.content);
+
+// Or piece by piece, as the model writes:
+for await (const event of cutpro.api.streamChatCompletion({ model: "deepseek/deepseek-v4.1-flash", messages })) {
+	process.stdout.write(event.choices[0]?.delta.content ?? "");
+}
+
+const { data } = await cutpro.api.createEmbeddings({ model: "baai/bge-m3", input: ["He finally beat the final boss"] });
+```
+
+Any other field of the OpenAI format goes along as written. The OpenAI SDK works with the same key too, with `baseURL: "https://api.cut.pro/api/v1"`.
+
+## Command line
+
+Every route is a command, and answers are JSON on the standard output, ready for `jq` or a coding agent.
+
+```bash
+npm install -g @cutpro/sdk   # or run it once with: npx @cutpro/sdk <command>
+cutpro login                 # or set CUTPRO_API_KEY
+
+cutpro upload podcast.mp4
+cutpro create-submission <video-id> --translate-to en
+cutpro list-clips <video-id> <submission-id> --sort rating --limit 5
+cutpro delete-renders --render-ids 1 --render-ids 2
+
+cutpro generate "a dog surfing at sunset" --model bytedance/seedance-2.5 --seconds 5 --credits 300 --output dog.mp4
+cutpro chat "Write three titles for a video about coffee" --model deepseek/deepseek-v4.1-flash
+```
+
+- `cutpro help` lists the commands and `cutpro <command> --help` says what each one takes.
+- A JSON field goes as text: `--timeframe '{"start":0,"end":1800}'`. The whole request can come in `--data '{...}'`, `--data @request.json` or `--data -`.
+- `generate --credits` is the most you accept to spend: above it, nothing is generated.
+- An error prints `{"code": "...", "status": 404}` on the standard error. The exit code is `1` for an error of the API and `2` for a wrong command.
+- `login` keeps the key in `~/.config/cutpro/key`, readable only by you.
+
 ## Errors
 
 Every error is a `CutProError` with a stable `code`, the HTTP `status` and `extra` when there is something to act on.
@@ -138,7 +202,7 @@ try {
 }
 ```
 
-`status` is `0` for errors raised by the client: `WAIT_TIMEOUT`, `API_KEY_IN_BROWSER`, `PROXY_REQUIRED_IN_BROWSER`, `INSECURE_BASE_URL`, or a generation that ended `failed` (its `error_code` becomes `code`, and the credits come back on their own). Full list in the [error catalog](https://cut.pro/docs/en/errors).
+`status` is `0` for errors raised by the client: `WAIT_TIMEOUT`, `API_KEY_IN_BROWSER`, `PROXY_REQUIRED_IN_BROWSER`, `INSECURE_BASE_URL`, `PATH_PARAM_INVALID`, `STREAM_INTERRUPTED` (a streamed answer ended before its end), or a generation that ended `failed` (its `error_code` becomes `code`, and the credits come back on their own). Full list in the [error catalog](https://cut.pro/docs/en/errors).
 
 ## In the browser
 
@@ -198,8 +262,9 @@ Every method takes `{ signal }` to cancel.
 - The key only travels in the `X-Api-Key` header, never in a URL, and a redirect is refused so it never follows one to another host.
 - `baseURL` must be `https`, except on localhost.
 - `generations.create` sends an `Idempotency-Key` (a fresh UUID unless you pass one), so a retry or a repeated call never charges twice.
-- Network blips, `429` and `5xx` are retried twice with backoff, honoring `Retry-After`; uploads are never retried.
+- Dropped connections, `429` and `5xx` are retried twice with backoff, honoring `Retry-After`; uploads and the `POST` methods of `cutpro.api` are never retried.
 - Each request has a timeout, and waiting uses the server's long poll instead of hammering it.
+- Nothing outlives a request: its timer and its listener on your `signal` go with it, and a stream you leave early closes its connection.
 
 ## Links
 

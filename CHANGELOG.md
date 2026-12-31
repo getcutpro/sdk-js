@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 (2026-12-31)
+
+- Added `cutpro.api`, with one typed method for every route of the Cut.Pro API (clips, renders, social posts, analytics and more), plus `cutpro.call` for routes newer than your installed version. These routes are server only, so `proxy()` does not forward them.
+- Added chat completions, with streaming, and embeddings through `cutpro.api`.
+- Added a `cutpro` command line with every route as a command, plus `login`, file upload, generation with a credit spending limit and chat.
+- Added the `PATH_PARAM_INVALID` and `STREAM_INTERRUPTED` error codes.
+
 ## 0.4.0 (2026-12-31)
 
 - **Breaking:** `GenerationKind` now includes `"story"`, `"videoedit"` and the rest of the public contract through generated types, and `GenerationErrorCode` adds `INPUT_UNSUPPORTED` and `SCRIPT_FAILED`, so exhaustive `switch` statements or `Record<GenerationErrorCode, …>` maps need the new cases.

@@ -1,4 +1,5 @@
 import type { AspectRatio, GenerationErrorCode, GenerationKind, GenerationMode, GenerationStatus, ModelEndpoint, ModelKind, ModelUnit, Preset } from "./contract.js";
+import { Api } from "./api.js";
 
 const API_ORIGIN = "https://api.cut.pro";
 const API_PATH = "/api/v1";
@@ -13,7 +14,7 @@ const RETRY_BASE_MS = 500;
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Keep uploads server-side because the proxy only forwards JSON.
 const MAX_PROXY_BODY_BYTES = 1024 * 1024;
-const USER_AGENT = "cutpro-js/0.4.0";
+const USER_AGENT = "cutpro-js/0.5.0";
 // Keep browser forwarding limited to model discovery and generation calls.
 const PROXIED: readonly [string, RegExp][] = [
 	["GET", /^\/models(\/featured)?$/],
@@ -84,8 +85,14 @@ export class CutProError extends Error {
 	}
 }
 
+type QueryValue = string | number | boolean | null | undefined | readonly (string | number)[];
+
+/** Sends one operation of the contract: path fields fill the route, the rest goes in the query of a read and in the body of a write. */
+export type ApiStream = <T>(method: string, path: string, params: object, options?: RequestOptions) => AsyncGenerator<T, void, undefined>;
+export type ApiCall = <T>(method: string, path: string, params: object, options?: RequestOptions, inQuery?: readonly string[]) => Promise<T>;
+
 interface Call extends RequestOptions {
-	query?: Record<string, string | number | undefined>;
+	query?: Record<string, QueryValue>;
 	body?: object | FormData;
 	auth?: boolean;
 	retry?: boolean;
@@ -121,10 +128,30 @@ function retryAfterMs(response: Response, attempt: number): number {
 	return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, 30_000) : RETRY_BASE_MS * 2 ** attempt;
 }
 
+function bodyOf(fields: Map<string, unknown>): object | FormData {
+	if (![...fields.values()].some((value) => value instanceof Blob)) return Object.fromEntries(fields);
+	const form = new FormData();
+	for (const [name, value] of fields) {
+		if (value instanceof File) form.append(name, value, value.name);
+		else if (value instanceof Blob) form.append(name, value, "upload");
+		else if (value !== undefined) form.append(name, String(value));
+	}
+	return form;
+}
+
+async function readBody(response: Response) {
+	const text = await response.text();
+	// A `Response` made without a type, as in a test or a proxy, says it is plain text even when it carries JSON.
+	if (response.headers.get("content-type")?.startsWith("text/plain") && !text.startsWith("{")) return text;
+	return text ? JSON.parse(text) : undefined;
+}
+
 export class CutPro {
 	readonly models: Models;
 	readonly generations: Generations;
 	readonly media: MediaLibrary;
+	/** Every route of the API, one method each: `cutpro.api.listVideos()`. Server side only, since `proxy()` forwards just generations. */
+	readonly api: Api;
 	readonly #apiKey: string | undefined;
 	readonly #baseURL: string;
 	readonly #direct: boolean;
@@ -151,13 +178,53 @@ export class CutPro {
 		this.models = new Models(this);
 		this.generations = new Generations(this);
 		this.media = new MediaLibrary(this);
+		this.api = new Api(
+			(...call) => this.call(...call),
+			(...call) => this.stream(...call),
+		);
 	}
 
-	async request<T>(method: string, path: string, call: Call = {}): Promise<T> {
+	/** Any route by its path in the reference: `cutpro.call("GET", "/videos/{videoId}", { videoId })`. The methods of `api` do this with types. */
+	async call<T>(method: string, path: string, params: object = {}, options?: RequestOptions, inQuery?: readonly string[]): Promise<T> {
+		return this.request(method, ...this.#operation(method, path, params, options, inQuery));
+	}
+
+	/** Like `call()`, for a route that answers with server-sent events. */
+	async *stream<T>(method: string, path: string, params: object = {}, options?: RequestOptions): AsyncGenerator<T, void, undefined> {
+		yield* this.#events<T>(method, ...this.#operation(method, path, params, options));
+	}
+
+	#operation(method: string, path: string, params: object, options: RequestOptions = {}, inQuery: readonly string[] = []): [string, Call] {
+		const fields = new Map(Object.entries(params));
+		const take = (name: string) => {
+			const value = fields.get(name);
+			fields.delete(name);
+			return value;
+		};
+		const route = path.replace(/\{(\w+)\}/g, (_, name: string) => {
+			const value = String(take(name) ?? "");
+			// A dot segment would resolve to another route.
+			if (/^\.{0,2}$/.test(value)) throw new CutProError("PATH_PARAM_INVALID", 0, { param: name });
+			return encodeURIComponent(value);
+		});
+		const idempotencyKey = take("idempotency_key");
+		const headers = idempotencyKey ? { ...options.headers, "Idempotency-Key": String(idempotencyKey) } : options.headers;
+		if (method === "GET" || method === "DELETE") return [route, { ...options, headers, query: Object.fromEntries(fields) }];
+
+		const query = Object.fromEntries(inQuery.map((name) => [name, take(name)]));
+		// Repeating a POST that may have gone through could publish or charge twice.
+		const retry = method !== "POST" || idempotencyKey !== undefined;
+		return [route, { ...options, headers, query, body: bodyOf(fields), retry }];
+	}
+
+	#prepare(method: string, path: string, call: Call): [URL, RequestInit] {
 		// Route public prices outside the versioned API prefix.
 		const target = path === "/prices" && this.#direct ? `${API_ORIGIN}${PRICES_PATH}` : `${this.#baseURL}${path}`;
 		const url = new URL(target);
-		for (const [key, value] of Object.entries(call.query ?? {})) if (value !== undefined) url.searchParams.set(key, String(value));
+		for (const [key, value] of Object.entries(call.query ?? {})) {
+			if (value === undefined || value === null) continue;
+			for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, String(item));
+		}
 
 		const headers: Record<string, string> = { Accept: "application/json", ...this.#headers, ...call.headers };
 		if (call.auth !== false && this.#apiKey) headers["X-Api-Key"] = this.#apiKey;
@@ -169,19 +236,82 @@ export class CutPro {
 			body = JSON.stringify(call.body);
 		}
 
-		const signal = call.signal ? AbortSignal.any([call.signal, AbortSignal.timeout(this.#timeoutMs)]) : AbortSignal.timeout(this.#timeoutMs);
-		for (let attempt = 0; ; attempt++) {
-			const response = await this.#fetch(url, { method, headers, body, signal, redirect: "error" });
-			if (response.ok) return response.json();
-			if (call.retry !== false && attempt < MAX_RETRIES && RETRYABLE.has(response.status)) {
-				await response.body?.cancel();
-				await sleep(retryAfterMs(response, attempt), signal);
-				continue;
-			}
-			const payload: { code?: unknown; extra?: Record<string, unknown> } | null = await response.json().catch(() => null);
-			throw new CutProError(typeof payload?.code === "string" ? payload.code : "UNEXPECTED_RESPONSE", response.status, payload?.extra);
+		return [url, { method, headers, body, redirect: "error" }];
+	}
+
+	async request<T>(method: string, path: string, call: Call = {}): Promise<T> {
+		const [url, init] = this.#prepare(method, path, call);
+		// `AbortSignal.timeout` and `AbortSignal.any` keep every finished request in memory until its timer fires.
+		const controller = new AbortController();
+		const abort = () => controller.abort(call.signal?.reason);
+		if (call.signal?.aborted) abort();
+		call.signal?.addEventListener("abort", abort, { once: true });
+		const timer = setTimeout(() => controller.abort(new DOMException("The request timed out", "TimeoutError")), this.#timeoutMs);
+		try {
+			return await this.#send(url, { ...init, signal: controller.signal }, controller.signal, call.retry === false ? 0 : MAX_RETRIES);
+		} finally {
+			clearTimeout(timer);
+			call.signal?.removeEventListener("abort", abort);
 		}
 	}
+
+	async *#events<T>(method: string, path: string, call: Call): AsyncGenerator<T, void, undefined> {
+		const [url, init] = this.#prepare(method, path, { ...call, headers: { ...call.headers, Accept: "text/event-stream" } });
+		const controller = new AbortController();
+		const abort = () => controller.abort(call.signal?.reason);
+		if (call.signal?.aborted) abort();
+		call.signal?.addEventListener("abort", abort, { once: true });
+		// The limit is on each silence, not on the whole answer nor on the time the caller takes with an event.
+		const within = async <R>(work: Promise<R>): Promise<R> => {
+			const timer = setTimeout(() => controller.abort(new DOMException("The request timed out", "TimeoutError")), this.#timeoutMs);
+			return work.finally(() => clearTimeout(timer));
+		};
+		let ended = false;
+		try {
+			const response = await within(this.#fetch(url, { ...init, signal: controller.signal }));
+			if (!response.ok) throw await errorOf(response);
+			if (!response.body) throw new CutProError("STREAM_INTERRUPTED", 0);
+			const reader = response.body.getReader();
+			const decoder = new TextDecoder();
+			let pending = "";
+			for (let part = await within(reader.read()); !part.done; part = await within(reader.read())) {
+				const lines = (pending + decoder.decode(part.value, { stream: true })).split("\n");
+				pending = lines.pop() ?? "";
+				for (const line of lines) {
+					const data = line.startsWith("data:") ? line.slice(5).trim() : "";
+					if (data === "[DONE]") ended = true;
+					if (!data || ended) continue;
+					const event = JSON.parse(data);
+					if (event.error) throw new CutProError(event.error.code ?? "AI_UNAVAILABLE", 0);
+					yield event;
+				}
+			}
+			if (!ended && pending.slice(5).trim() !== "[DONE]") throw new CutProError("STREAM_INTERRUPTED", 0);
+		} finally {
+			call.signal?.removeEventListener("abort", abort);
+			// A caller that stops halfway lets the connection go.
+			controller.abort();
+		}
+	}
+
+	async #send(url: URL, init: RequestInit, signal: AbortSignal, retries: number) {
+		for (let attempt = 0; ; attempt++) {
+			const left = attempt < retries;
+			const response = await this.#fetch(url, init).catch((error: unknown) => {
+				if (!left || signal.aborted) throw error;
+			});
+			if (response?.ok) return readBody(response);
+			if (response && !(left && RETRYABLE.has(response.status))) throw await errorOf(response);
+			// An unread body holds its connection.
+			await response?.body?.cancel();
+			await sleep(response ? retryAfterMs(response, attempt) : RETRY_BASE_MS * 2 ** attempt, signal);
+		}
+	}
+}
+
+async function errorOf(response: Response): Promise<CutProError> {
+	const payload: { code?: unknown; extra?: Record<string, unknown> } | null = await response.json().catch(() => null);
+	return new CutProError(typeof payload?.code === "string" ? payload.code : "UNEXPECTED_RESPONSE", response.status, payload?.extra);
 }
 
 class Models {
@@ -291,16 +421,48 @@ export async function verifyWebhook(rawBody: string, signature: string | null, s
 	// After a secret is rotated, both sign for a day.
 	const candidates = parts.flatMap((part) => (part.name === "v1" && /^[0-9a-f]{64}$/.test(part.value) ? [part.value] : []));
 	if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > toleranceSeconds || candidates.length === 0) return false;
-	const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-	const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${rawBody}`)));
-	const expected = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-	// Compare every character to avoid leaking the signature mismatch position.
-	const matches = candidates.map((candidate) => {
-		let difference = 0;
-		for (let index = 0; index < expected.length; index++) difference |= expected.charCodeAt(index) ^ candidate.charCodeAt(index);
-		return difference === 0;
-	});
+	const key = await hmacKey(secret);
+	const signed = encoder.encode(`${t}.${rawBody}`);
+	const matches = await Promise.all(candidates.map((candidate) => crypto.subtle.verify("HMAC", key, bytesOfHex(candidate), signed)));
 	return matches.includes(true);
+}
+
+const encoder = new TextEncoder();
+let lastKey: { secret: string; key: Promise<CryptoKey> } | undefined;
+
+// A server checks every webhook with the same secret, and importing it costs more than the check.
+function hmacKey(secret: string): Promise<CryptoKey> {
+	if (lastKey?.secret !== secret) lastKey = { secret, key: crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]) };
+	return lastKey.key;
+}
+
+function bytesOfHex(hex: string): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(hex.length / 2);
+	for (let index = 0; index < bytes.length; index++) bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+	return bytes;
+}
+
+// Stops at the limit instead of holding whatever the page sends.
+async function readLimited(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer> | null> {
+	if (Number(request.headers.get("content-length")) > limit) return null;
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	const reader = request.body?.getReader();
+	for (let part = await reader?.read(); part && !part.done; part = await reader?.read()) {
+		size += part.value.byteLength;
+		if (size > limit) {
+			await reader?.cancel();
+			return null;
+		}
+		chunks.push(part.value);
+	}
+	const body = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		body.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return body;
 }
 
 /** Server route for forwarding allowlisted browser requests without exposing the API key. */
@@ -312,8 +474,8 @@ export async function proxy(request: Request, options: ProxyOptions = {}): Promi
 	const path = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) || "/" : "";
 	if (!PROXIED.some(([method, pattern]) => method === request.method && pattern.test(path))) return Response.json({ code: "NOT_FOUND" }, { status: 404 });
 	if (options.authorize && !(await options.authorize(request))) return Response.json({ code: "UNAUTHORIZED" }, { status: 401 });
-	const body = request.method === "GET" ? undefined : await request.arrayBuffer();
-	if (body && body.byteLength > MAX_PROXY_BODY_BYTES) return Response.json({ code: "PAYLOAD_TOO_LARGE" }, { status: 413 });
+	const body = request.method === "GET" ? undefined : await readLimited(request, MAX_PROXY_BODY_BYTES);
+	if (body === null) return Response.json({ code: "PAYLOAD_TOO_LARGE" }, { status: 413 });
 
 	const target = path === "/prices" ? new URL(PRICES_PATH, API_ORIGIN) : new URL(`${API_PATH}${path}`, API_ORIGIN);
 	target.search = url.search;
@@ -322,13 +484,14 @@ export async function proxy(request: Request, options: ProxyOptions = {}): Promi
 		const value = request.headers.get(name);
 		if (value) headers.set(name, value);
 	}
-	const upstream = await (options.fetch ?? fetch)(target, { method: request.method, headers, body, redirect: "error" });
+	const upstream = await (options.fetch ?? fetch)(target, { method: request.method, headers, body, redirect: "error", signal: request.signal });
 	return new Response(upstream.body, {
 		status: upstream.status,
 		headers: { "Content-Type": upstream.headers.get("content-type") ?? "application/json", "Cache-Control": "no-store" },
 	});
 }
 
+export type * from "./api.js";
 export type * from "./contract.js";
 
 export type OptionValue = string | number | boolean | string[];

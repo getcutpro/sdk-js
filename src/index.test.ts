@@ -240,3 +240,171 @@ describe("verifyWebhook", () => {
 		expect(await verifyWebhook(body, null, secret)).toBe(false);
 	});
 });
+
+describe("api", () => {
+	const base = "https://api.cut.pro/api/v1";
+
+	it("fills the path and sends the rest of a read in the query", async () => {
+		const { fetcher, sent } = mockFetch([
+			[200, { clips: [] }],
+			[200, {}],
+		]);
+		const { api } = new CutPro({ apiKey: "key", fetch: fetcher });
+		await api.listClips({ videoId: "1/2", submissionId: "s", limit: 5, sort: "rating" });
+		await api.previewEdit({ edit_id: "e", at: [1, 2.5] });
+		expect(sent.map((call) => call.url.href)).toEqual([`${base}/videos/1%2F2/submissions/s/clips?limit=5&sort=rating`, `${base}/edits/e/preview?at=1&at=2.5`]);
+	});
+
+	it("refuses a path that would reach another route", async () => {
+		const { fetcher, sent } = mockFetch([]);
+		const { api } = new CutPro({ apiKey: "key", fetch: fetcher });
+		for (const videoId of ["", ".", ".."]) expect(() => api.deleteVideo({ videoId })).toThrow("PATH_PARAM_INVALID");
+		expect(sent).toHaveLength(0);
+	});
+
+	it("never repeats a POST without an idempotency key", async () => {
+		const { fetcher, sent } = mockFetch([[503, { code: "BUSY" }]]);
+		const { api } = new CutPro({ apiKey: "key", fetch: fetcher });
+		await expect(api.deleteVideos({ video_ids: ["1"] })).rejects.toThrow("503 BUSY");
+		expect(sent.map(({ method, body }) => [method, body])).toEqual([["POST", '{"video_ids":["1"]}']]);
+	});
+
+	it("splits a generation into query, header and body", async () => {
+		const { fetcher, sent } = mockFetch([[201, generation("processing")]]);
+		await new CutPro({ apiKey: "key", fetch: fetcher }).api.createGeneration({ prompt: "a dog", credits: 9, wait: 30, idempotency_key: "abc" });
+		expect(sent[0]?.url.search).toBe("?wait=30");
+		expect(sent[0]?.headers["idempotency-key"]).toBe("abc");
+		expect(sent[0]?.body).toBe('{"prompt":"a dog","credits":9}');
+	});
+
+	it("uploads a file as a form", async () => {
+		const { fetcher, sent } = mockFetch([[200, {}]]);
+		await new CutPro({ apiKey: "key", fetch: fetcher }).api.uploadPersonaShotPhoto({ id: "p", photo: new File(["PNG"], "shoe.png"), rights_confirmed: "true" });
+		const form = sent[0]?.body;
+		if (!(form instanceof FormData)) throw new Error("not a form");
+		const photo = form.get("photo");
+		expect(photo instanceof File && photo.name).toBe("shoe.png");
+		expect(form.get("rights_confirmed")).toBe("true");
+	});
+
+	it("reads text and empty answers", async () => {
+		const answer = (body: string | null, type: string) => new CutPro({ apiKey: "key", fetch: async () => new Response(body, { headers: { "Content-Type": type } }) }).api;
+		expect(await answer("1\n00:00", "text/plain; charset=utf-8").downloadVideoSubtitles({ videoId: "1" })).toBe("1\n00:00");
+		expect(await answer(null, "application/json").requestVideoQuality({ videoId: "1" })).toBeUndefined();
+	});
+});
+
+describe("requests", () => {
+	it("leave no listener or timer behind", async () => {
+		const controller = new AbortController();
+		let listeners = 0;
+		const { signal } = controller;
+		const add = signal.addEventListener.bind(signal);
+		const remove = signal.removeEventListener.bind(signal);
+		signal.addEventListener = (...args: Parameters<typeof add>) => {
+			listeners++;
+			add(...args);
+		};
+		signal.removeEventListener = (...args: Parameters<typeof remove>) => {
+			listeners--;
+			remove(...args);
+		};
+		const { fetcher } = mockFetch([
+			[503, {}],
+			[200, { models: [] }],
+			[404, { code: "MODEL_UNAVAILABLE" }],
+		]);
+		const client = new CutPro({ apiKey: "key", fetch: fetcher });
+		await client.models.list({}, { signal });
+		await client.models.list({}, { signal }).catch(() => {});
+		expect(listeners).toBe(0);
+	});
+
+	it("try again after a dropped connection, except a POST that could charge twice", async () => {
+		let calls = 0;
+		const fetcher: Fetch = async () => {
+			if (++calls === 1) throw new TypeError("fetch failed");
+			return Response.json({ videos: [] });
+		};
+		const client = new CutPro({ apiKey: "key", fetch: fetcher });
+		await client.api.listVideos();
+		expect(calls).toBe(2);
+		calls = 0;
+		expect(client.api.renderClip({ videoId: "1", submissionId: "2", clipId: "3" })).rejects.toThrow("fetch failed");
+		expect(calls).toBe(1);
+	});
+
+	it("give up after the time limit", async () => {
+		const fetcher: Fetch = (_input, init) => new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+		expect(new CutPro({ apiKey: "key", fetch: fetcher, timeoutMs: 20 }).models.list()).rejects.toThrow("timed out");
+	});
+});
+
+describe("streamed chat", () => {
+	const chunk = (content: string) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\n`;
+	function streaming(parts: string[]) {
+		const encoder = new TextEncoder();
+		const state = { cancelled: false, body: "" };
+		const fetcher: Fetch = async (_input, init) => {
+			state.body = String(init?.body);
+			init?.signal?.addEventListener("abort", () => {
+				state.cancelled = true;
+			});
+			const body = new ReadableStream({
+				pull(controller) {
+					const part = parts.shift();
+					if (part === undefined) controller.close();
+					else controller.enqueue(encoder.encode(part));
+				},
+			});
+			return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+		};
+		return { client: new CutPro({ apiKey: "key", fetch: fetcher }), state };
+	}
+	const read = async (client: CutPro) => {
+		const said: string[] = [];
+		for await (const event of client.api.streamChatCompletion({ model: "m", messages: [], top_p: 0.5 })) said.push(event.choices[0]?.delta.content ?? "");
+		return said;
+	};
+
+	it("joins events cut in the middle", async () => {
+		const whole = `${chunk("Boss")}${chunk(" down")}data: [DONE]\n\n`;
+		const { client, state } = streaming([whole.slice(0, 20), whole.slice(20, 90), whole.slice(90)]);
+		expect(await read(client)).toEqual(["Boss", " down"]);
+		expect(JSON.parse(state.body)).toEqual({ model: "m", messages: [], top_p: 0.5, stream: true });
+	});
+
+	it("tells an answer that broke from one that ended", async () => {
+		expect(read(streaming([chunk("Boss")]).client)).rejects.toThrow("STREAM_INTERRUPTED");
+		expect(read(streaming([chunk("Boss"), 'data: {"error":{"code":"AI_UNAVAILABLE"}}\n\n']).client)).rejects.toThrow("AI_UNAVAILABLE");
+	});
+
+	it("lets the connection go when the reader stops", async () => {
+		const { client, state } = streaming([chunk("Boss"), chunk(" down")]);
+		for await (const _event of client.api.streamChatCompletion({ model: "m", messages: [] })) break;
+		expect(state.cancelled).toBe(true);
+	});
+});
+
+describe("limits", () => {
+	it("stops a page that streams more than the proxy forwards", async () => {
+		let sent = 0;
+		const body = new ReadableStream({
+			pull(controller) {
+				sent += 256 * 1024;
+				controller.enqueue(new Uint8Array(256 * 1024));
+			},
+		});
+		const response = await proxy(new Request("https://site.example/generations", { method: "POST", body }), { apiKey: "key" });
+		expect(response.status).toBe(413);
+		expect(sent).toBeLessThan(3 * 1024 * 1024);
+	});
+
+	it("checks each webhook with the secret given, not the last one used", async () => {
+		const t = Math.floor(Date.now() / 1000);
+		const sign = (secret: string) => `t=${t},v1=${createHmac("sha256", secret).update(`${t}.{}`).digest("hex")}`;
+		expect(await verifyWebhook("{}", sign("one"), "one")).toBe(true);
+		expect(await verifyWebhook("{}", sign("two"), "two")).toBe(true);
+		expect(await verifyWebhook("{}", sign("one"), "two")).toBe(false);
+	});
+});
