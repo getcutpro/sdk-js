@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 (2026-12-31)
+
+- **Breaking:** the `cutpro` command line is no longer part of `@cutpro/sdk`, so installing the package no longer adds the `cutpro` command and `npx @cutpro/sdk <command>` no longer works. If you use it in scripts or coding agents, switch to the [`cutpro` CLI](https://github.com/getcutpro/cli).
+- On Node.js, requests now go through `node:http`, at less than half the cost of Node's `fetch`, and connections stay open between calls. A custom `fetch`, a mock or an undici proxy still sees every request.
+
 ## 0.5.0 (2026-12-31)
 
 - Added `cutpro.api`, with one typed method for every route of the Cut.Pro API (clips, renders, social posts, analytics and more), plus `cutpro.call` for routes newer than your installed version. These routes are server only, so `proxy()` does not forward them.

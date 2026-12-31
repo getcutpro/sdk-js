@@ -14,7 +14,7 @@ const RETRY_BASE_MS = 500;
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Keep uploads server-side because the proxy only forwards JSON.
 const MAX_PROXY_BODY_BYTES = 1024 * 1024;
-const USER_AGENT = "cutpro-js/0.5.0";
+const USER_AGENT = "cutpro-js/0.6.0";
 // Keep browser forwarding limited to model discovery and generation calls.
 const PROXIED: readonly [string, RegExp][] = [
 	["GET", /^\/models(\/featured)?$/],
@@ -98,6 +98,130 @@ interface Call extends RequestOptions {
 	retry?: boolean;
 }
 
+/** What one attempt answered, whichever way it was sent. */
+interface Reply {
+	status: number;
+	text: string;
+	type: string | null | undefined;
+	retryAfter: string | null | undefined;
+}
+
+type Send = (method: string, url: string, headers: Record<string, string>, body: string | undefined, stop: Stop) => Promise<Reply>;
+
+/** Ends whatever a request is waiting for. `AbortSignal.timeout` and `AbortSignal.any` keep every finished request in memory until its timer fires. */
+class Stop {
+	readonly #timer: ReturnType<typeof setTimeout>;
+	readonly #signal: AbortSignal | undefined;
+	readonly #abort = () => this.#end(this.#signal?.reason);
+	#listener: ((reason: unknown) => void) | undefined;
+	#reason: unknown;
+	ended = false;
+
+	constructor(ms: number, signal?: AbortSignal) {
+		this.#timer = setTimeout(() => this.#end(new DOMException("The request timed out", "TimeoutError")), ms);
+		this.#signal = signal;
+		if (signal?.aborted) this.#abort();
+		else signal?.addEventListener("abort", this.#abort, { once: true });
+	}
+
+	#end(reason: unknown): void {
+		this.ended = true;
+		this.#reason = reason;
+		this.#listener?.(reason);
+	}
+
+	/** A request waits for one thing at a time, so only the last listener is told. */
+	listen(listener: (reason: unknown) => void): void {
+		this.#listener = listener;
+		if (this.ended) listener(this.#reason);
+	}
+
+	release(): void {
+		clearTimeout(this.#timer);
+		this.#signal?.removeEventListener("abort", this.#abort);
+	}
+}
+
+const IDLE_SOCKET_MS = 30_000;
+// Below this, starting a thread costs more than the decompression.
+const INFLATE_INLINE_BYTES = 64 * 1024;
+const nativeFetch = globalThis.fetch;
+
+/** Node's own HTTP client, which costs less than half of its `fetch`. Undefined in every other runtime. */
+function nodeSend(): Send | undefined {
+	if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return;
+	// Bun, Deno and Workers also answer for `node:http`, on top of a `fetch` that is already the fast way there.
+	if (typeof navigator !== "undefined" && !navigator.userAgent?.startsWith("Node.js/")) return;
+	if ("Bun" in globalThis || "Deno" in globalThis || process.env.NODE_USE_ENV_PROXY || process.execArgv.includes("--use-env-proxy")) return;
+	const http = process.getBuiltinModule("node:http");
+	const https = process.getBuiltinModule("node:https");
+	const zlib = process.getBuiltinModule("node:zlib");
+	const pools = { "http:": new http.Agent({ keepAlive: true, timeout: IDLE_SOCKET_MS }), "https:": new https.Agent({ keepAlive: true, timeout: IDLE_SOCKET_MS }) };
+
+	return (method, address, headers, body, stop) =>
+		new Promise((resolve, reject) => {
+			const url = new URL(address);
+			// A flat list is written as it is, without a header object in between.
+			const list = ["Host", url.host, "Accept-Encoding", "gzip"];
+			for (const name in headers) list.push(name, headers[name] ?? "");
+			if (body !== undefined || method !== "GET") list.push("Content-Length", String(body === undefined ? 0 : Buffer.byteLength(body)));
+			const secure = url.protocol === "https:";
+			const request = (secure ? https : http).request({
+				agent: pools[secure ? "https:" : "http:"],
+				host: url.hostname.replace(/^\[|\]$/g, ""),
+				port: url.port || (secure ? 443 : 80),
+				path: url.pathname + url.search,
+				method,
+				headers: list,
+			});
+			stop.listen((reason) => {
+				reject(reason);
+				request.destroy();
+			});
+			request.on("error", reject);
+			request.on("response", (response) => {
+				const chunks: Buffer[] = [];
+				const finish = (raw: Buffer) =>
+					resolve({
+						status: response.statusCode ?? 0,
+						text: raw.toString(),
+						type: response.headers["content-type"],
+						retryAfter: response.headers["retry-after"],
+					});
+				response.on("error", reject);
+				response.on("data", (chunk: Buffer) => chunks.push(chunk));
+				response.on("end", () => {
+					const raw = chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks);
+					if (response.headers["content-encoding"] !== "gzip" || raw.length === 0) finish(raw);
+					else if (raw.length > INFLATE_INLINE_BYTES) zlib.gunzip(raw, (error, inflated) => (error ? reject(error) : finish(inflated)));
+					else {
+						try {
+							finish(zlib.gunzipSync(raw));
+						} catch (error) {
+							reject(error);
+						}
+					}
+				});
+			});
+			request.end(body);
+		});
+}
+
+let direct: Send | undefined | null = null;
+
+/** The direct way, unless somebody replaced `fetch` or its dispatcher: a mock or a proxy has to see the request. */
+function directSend(): Send | undefined {
+	if (globalThis.fetch !== nativeFetch) return;
+	const dispatcher: object | undefined = Reflect.get(globalThis, Symbol.for("undici.globalDispatcher.1"));
+	if (dispatcher && dispatcher.constructor.name !== "Agent") return;
+	if (direct === null) direct = nodeSend();
+	return direct;
+}
+
+async function replyOf(response: Response): Promise<Reply> {
+	return { status: response.status, text: await response.text(), type: response.headers.get("content-type"), retryAfter: response.headers.get("retry-after") };
+}
+
 const inBrowser = () => typeof window !== "undefined" && typeof document !== "undefined";
 const envApiKey = () => (typeof process !== "undefined" ? process.env?.CUTPRO_API_KEY : undefined);
 
@@ -123,8 +247,8 @@ function resolveBase(baseURL: string): string {
 	return base.href.replace(/\/+$/, "");
 }
 
-function retryAfterMs(response: Response, attempt: number): number {
-	const seconds = Number(response.headers.get("retry-after"));
+function retryAfterMs(reply: Reply | undefined, attempt: number): number {
+	const seconds = Number(reply?.retryAfter);
 	return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, 30_000) : RETRY_BASE_MS * 2 ** attempt;
 }
 
@@ -139,10 +263,9 @@ function bodyOf(fields: Map<string, unknown>): object | FormData {
 	return form;
 }
 
-async function readBody(response: Response) {
-	const text = await response.text();
+function readBody({ text, type }: Reply) {
 	// A `Response` made without a type, as in a test or a proxy, says it is plain text even when it carries JSON.
-	if (response.headers.get("content-type")?.startsWith("text/plain") && !text.startsWith("{")) return text;
+	if (type?.startsWith("text/plain") && !text.startsWith("{")) return text;
 	return text ? JSON.parse(text) : undefined;
 }
 
@@ -157,7 +280,7 @@ export class CutPro {
 	readonly #direct: boolean;
 	readonly #workspaceId: string | undefined;
 	readonly #timeoutMs: number;
-	readonly #fetch: Fetch;
+	readonly #fetch: Fetch | undefined;
 	readonly #headers: Record<string, string>;
 
 	constructor(options: CutProOptions = {}) {
@@ -172,7 +295,7 @@ export class CutPro {
 		this.#direct = options.baseURL === undefined;
 		this.#workspaceId = options.workspaceId;
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-		this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
+		this.#fetch = options.fetch;
 		// Omit User-Agent in browsers to avoid a CORS preflight.
 		this.#headers = browser ? (options.headers ?? {}) : { "User-Agent": USER_AGENT, ...options.headers };
 		this.models = new Models(this);
@@ -217,46 +340,62 @@ export class CutPro {
 		return [route, { ...options, headers, query, body: bodyOf(fields), retry }];
 	}
 
-	#prepare(method: string, path: string, call: Call): [URL, RequestInit] {
+	#prepare(path: string, call: Call): [string, Record<string, string>, string | FormData | undefined] {
 		// Route public prices outside the versioned API prefix.
-		const target = path === "/prices" && this.#direct ? `${API_ORIGIN}${PRICES_PATH}` : `${this.#baseURL}${path}`;
-		const url = new URL(target);
-		for (const [key, value] of Object.entries(call.query ?? {})) {
+		let url = path === "/prices" && this.#direct ? `${API_ORIGIN}${PRICES_PATH}` : `${this.#baseURL}${path}`;
+		let separator = path.includes("?") ? "&" : "?";
+		for (const key in call.query) {
+			const value = call.query[key];
 			if (value === undefined || value === null) continue;
-			for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, String(item));
+			for (const item of Array.isArray(value) ? value : [value]) {
+				url += `${separator}${encodeURIComponent(key)}=${encodeURIComponent(item)}`;
+				separator = "&";
+			}
 		}
 
 		const headers: Record<string, string> = { Accept: "application/json", ...this.#headers, ...call.headers };
 		if (call.auth !== false && this.#apiKey) headers["X-Api-Key"] = this.#apiKey;
 		if (call.auth !== false && this.#workspaceId) headers["X-Workspace-Id"] = this.#workspaceId;
-		let body: string | FormData | undefined;
-		if (call.body instanceof FormData) body = call.body;
-		else if (call.body) {
-			headers["Content-Type"] = "application/json";
-			body = JSON.stringify(call.body);
-		}
-
-		return [url, { method, headers, body, redirect: "error" }];
+		if (!call.body || call.body instanceof FormData) return [url, headers, call.body];
+		headers["Content-Type"] = "application/json";
+		return [url, headers, JSON.stringify(call.body)];
 	}
 
 	async request<T>(method: string, path: string, call: Call = {}): Promise<T> {
-		const [url, init] = this.#prepare(method, path, call);
-		// `AbortSignal.timeout` and `AbortSignal.any` keep every finished request in memory until its timer fires.
-		const controller = new AbortController();
-		const abort = () => controller.abort(call.signal?.reason);
-		if (call.signal?.aborted) abort();
-		call.signal?.addEventListener("abort", abort, { once: true });
-		const timer = setTimeout(() => controller.abort(new DOMException("The request timed out", "TimeoutError")), this.#timeoutMs);
+		const [url, headers, body] = this.#prepare(path, call);
+		const direct = this.#fetch || body instanceof FormData ? undefined : directSend();
+		const stop = new Stop(this.#timeoutMs, call.signal);
+		const retries = call.retry === false ? 0 : MAX_RETRIES;
 		try {
-			return await this.#send(url, { ...init, signal: controller.signal }, controller.signal, call.retry === false ? 0 : MAX_RETRIES);
+			for (let attempt = 0; ; attempt++) {
+				const left = attempt < retries;
+				const sent = direct && !(body instanceof FormData) ? direct(method, url, headers, body, stop) : this.#fetched(method, url, headers, body, stop);
+				const reply = await sent.catch((error: unknown): undefined => {
+					if (!left || stop.ended) throw error;
+				});
+				if (reply && reply.status >= 200 && reply.status < 300) return readBody(reply);
+				if (reply && !(left && RETRYABLE.has(reply.status))) throw errorOf(reply);
+				await new Promise<void>((resolve, reject) => {
+					const timer = setTimeout(resolve, retryAfterMs(reply, attempt));
+					stop.listen((reason) => {
+						clearTimeout(timer);
+						reject(reason);
+					});
+				});
+			}
 		} finally {
-			clearTimeout(timer);
-			call.signal?.removeEventListener("abort", abort);
+			stop.release();
 		}
 	}
 
+	async #fetched(method: string, url: string, headers: Record<string, string>, body: string | FormData | undefined, stop: Stop): Promise<Reply> {
+		const controller = new AbortController();
+		stop.listen((reason) => controller.abort(reason));
+		return replyOf(await (this.#fetch ?? fetch)(url, { method, headers, body, redirect: "error", signal: controller.signal }));
+	}
+
 	async *#events<T>(method: string, path: string, call: Call): AsyncGenerator<T, void, undefined> {
-		const [url, init] = this.#prepare(method, path, { ...call, headers: { ...call.headers, Accept: "text/event-stream" } });
+		const [url, headers, body] = this.#prepare(path, { ...call, headers: { ...call.headers, Accept: "text/event-stream" } });
 		const controller = new AbortController();
 		const abort = () => controller.abort(call.signal?.reason);
 		if (call.signal?.aborted) abort();
@@ -268,8 +407,8 @@ export class CutPro {
 		};
 		let ended = false;
 		try {
-			const response = await within(this.#fetch(url, { ...init, signal: controller.signal }));
-			if (!response.ok) throw await errorOf(response);
+			const response = await within((this.#fetch ?? fetch)(url, { method, headers, body, redirect: "error", signal: controller.signal }));
+			if (!response.ok) throw errorOf(await replyOf(response));
 			if (!response.body) throw new CutProError("STREAM_INTERRUPTED", 0);
 			const reader = response.body.getReader();
 			const decoder = new TextDecoder();
@@ -293,25 +432,16 @@ export class CutPro {
 			controller.abort();
 		}
 	}
-
-	async #send(url: URL, init: RequestInit, signal: AbortSignal, retries: number) {
-		for (let attempt = 0; ; attempt++) {
-			const left = attempt < retries;
-			const response = await this.#fetch(url, init).catch((error: unknown) => {
-				if (!left || signal.aborted) throw error;
-			});
-			if (response?.ok) return readBody(response);
-			if (response && !(left && RETRYABLE.has(response.status))) throw await errorOf(response);
-			// An unread body holds its connection.
-			await response?.body?.cancel();
-			await sleep(response ? retryAfterMs(response, attempt) : RETRY_BASE_MS * 2 ** attempt, signal);
-		}
-	}
 }
 
-async function errorOf(response: Response): Promise<CutProError> {
-	const payload: { code?: unknown; extra?: Record<string, unknown> } | null = await response.json().catch(() => null);
-	return new CutProError(typeof payload?.code === "string" ? payload.code : "UNEXPECTED_RESPONSE", response.status, payload?.extra);
+function errorOf({ status, text }: Reply): CutProError {
+	try {
+		const payload: { code?: unknown; extra?: Record<string, unknown> } | null = JSON.parse(text);
+		if (typeof payload?.code === "string") return new CutProError(payload.code, status, payload.extra);
+	} catch {
+		// A page of a proxy in between is not JSON.
+	}
+	return new CutProError("UNEXPECTED_RESPONSE", status);
 }
 
 class Models {

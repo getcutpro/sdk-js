@@ -6,7 +6,7 @@ One API key for video, image and voice models: Seedance 2.5, Wan 3, Kling O3, Ve
 
 The same key runs the rest of Cut.Pro: clips from long videos and lives, renders, posts to social networks, analytics and more, [one typed method per route](#the-whole-api).
 
-Typed, zero dependencies, 7 KB minified and gzipped, one ES module on native `fetch` and Web Crypto. It comes with a [command line](#command-line) that has every route too. Built and tested with Bun; runs on Bun, Node 20.3+, Deno, Cloudflare Workers, Vercel Edge and in the browser through your own server.
+Typed, zero dependencies, 7 KB minified and gzipped, one ES module on native `fetch` and Web Crypto. Built and tested with Bun; runs on Bun, Node 20.3+, Deno, Cloudflare Workers, Vercel Edge and in the browser through your own server.
 
 ```bash
 bun add @cutpro/sdk
@@ -154,26 +154,7 @@ Any other field of the OpenAI format goes along as written. The OpenAI SDK works
 
 ## Command line
 
-Every route is a command, and answers are JSON on the standard output, ready for `jq` or a coding agent.
-
-```bash
-npm install -g @cutpro/sdk   # or run it once with: npx @cutpro/sdk <command>
-cutpro login                 # or set CUTPRO_API_KEY
-
-cutpro upload podcast.mp4
-cutpro create-submission <video-id> --translate-to en
-cutpro list-clips <video-id> <submission-id> --sort rating --limit 5
-cutpro delete-renders --render-ids 1 --render-ids 2
-
-cutpro generate "a dog surfing at sunset" --model bytedance/seedance-2.5 --seconds 5 --credits 300 --output dog.mp4
-cutpro chat "Write three titles for a video about coffee" --model deepseek/deepseek-v4.1-flash
-```
-
-- `cutpro help` lists the commands and `cutpro <command> --help` says what each one takes.
-- A JSON field goes as text: `--timeframe '{"start":0,"end":1800}'`. The whole request can come in `--data '{...}'`, `--data @request.json` or `--data -`.
-- `generate --credits` is the most you accept to spend: above it, nothing is generated.
-- An error prints `{"code": "...", "status": 404}` on the standard error. The exit code is `1` for an error of the API and `2` for a wrong command.
-- `login` keeps the key in `~/.config/cutpro/key`, readable only by you.
+The [`cutpro` command](https://github.com/getcutpro/cli) has every route too, for scripts, coding agents and the terminal.
 
 ## Errors
 
@@ -264,6 +245,7 @@ Every method takes `{ signal }` to cancel.
 - `generations.create` sends an `Idempotency-Key` (a fresh UUID unless you pass one), so a retry or a repeated call never charges twice.
 - Dropped connections, `429` and `5xx` are retried twice with backoff, honoring `Retry-After`; uploads and the `POST` methods of `cutpro.api` are never retried.
 - Each request has a timeout, and waiting uses the server's long poll instead of hammering it.
+- On Node.js, requests go through `node:http` itself, at less than half the cost of its `fetch`, and connections stay open between calls. A `fetch` of your own, a mock or an undici proxy still sees every request.
 - Nothing outlives a request: its timer and its listener on your `signal` go with it, and a stream you leave early closes its connection.
 
 ## Links

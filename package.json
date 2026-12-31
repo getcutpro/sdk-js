@@ -1,7 +1,7 @@
 {
 	"name": "@cutpro/sdk",
-	"version": "0.5.0",
-	"description": "Cut.Pro API client and command line: clip long videos, post to social networks, and generate with Seedance, Wan, Kling, Veo, Nano Banana, Seedream, GPT Image and Gemini TTS, all with one key",
+	"version": "0.6.0",
+	"description": "Cut.Pro API client: clip long videos, post to social networks, and generate with Seedance, Wan, Kling, Veo, Nano Banana, Seedream, GPT Image and Gemini TTS, all with one key",
 	"license": "MIT",
 	"author": "Cut.Pro",
 	"homepage": "https://cut.pro/docs/en/generations",
@@ -14,7 +14,6 @@
 		"ai",
 		"api",
 		"browser",
-		"cli",
 		"clipping",
 		"social-media",
 		"bun",
@@ -53,9 +52,6 @@
 			"default": "./dist/index.js"
 		}
 	},
-	"bin": {
-		"cutpro": "./dist/cli.js"
-	},
 	"files": [
 		"dist"
 	],
@@ -64,10 +60,11 @@
 		"provenance": true
 	},
 	"scripts": {
-		"build": "rm -rf dist && bun build src/index.ts --outdir dist --target browser --format esm --sourcemap=linked && bun build src/cli.ts --outdir dist --target node --format esm --minify-syntax --minify-whitespace && tsc -p tsconfig.json --emitDeclarationOnly --outDir dist && rm dist/cli.d.ts dist/commands.d.ts",
+		"build": "rm -rf dist && bun build src/index.ts --outdir dist --target browser --format esm --sourcemap=linked && tsc -p tsconfig.json --emitDeclarationOnly --outDir dist",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
-		"test": "bun test",
-		"prepublishOnly": "bun run typecheck && bun test && bun run build"
+		"test": "bun test src",
+		"test:node": "node --test test/node.mjs",
+		"prepublishOnly": "bun run typecheck && bun run test && bun run build && bun run test:node"
 	},
 	"devDependencies": {
 		"@types/bun": "1.4.4",

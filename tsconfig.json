@@ -12,5 +12,5 @@
 		"rootDir": "src",
 		"skipLibCheck": true
 	},
-	"include": ["src/index.ts", "src/cli.ts"]
+	"include": ["src/index.ts"]
 }
