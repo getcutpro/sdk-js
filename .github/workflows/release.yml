@@ -16,7 +16,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: bun install --frozen-lockfile
-      - run: bun run typecheck && bun run test && bun run build && bun run test:node
+      - run: bun run typecheck && bun run test && bun run build && bun run test:node && bun run test:runtimes
       - name: Publish to npm with provenance
         run: |
           if npm view "@cutpro/sdk@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then

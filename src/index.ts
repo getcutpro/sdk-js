@@ -14,7 +14,7 @@ const RETRY_BASE_MS = 500;
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Keep uploads server-side because the proxy only forwards JSON.
 const MAX_PROXY_BODY_BYTES = 1024 * 1024;
-const USER_AGENT = "cutpro-js/0.6.0";
+const USER_AGENT = "cutpro-js/0.6.1";
 // Keep browser forwarding limited to model discovery and generation calls.
 const PROXIED: readonly [string, RegExp][] = [
 	["GET", /^\/models(\/featured)?$/],
@@ -391,7 +391,7 @@ export class CutPro {
 	async #fetched(method: string, url: string, headers: Record<string, string>, body: string | FormData | undefined, stop: Stop): Promise<Reply> {
 		const controller = new AbortController();
 		stop.listen((reason) => controller.abort(reason));
-		return replyOf(await (this.#fetch ?? fetch)(url, { method, headers, body, redirect: "error", signal: controller.signal }));
+		return replyOf(await (this.#fetch ?? fetch)(url, { method, headers, body, redirect: "manual", signal: controller.signal }));
 	}
 
 	async *#events<T>(method: string, path: string, call: Call): AsyncGenerator<T, void, undefined> {
@@ -407,7 +407,7 @@ export class CutPro {
 		};
 		let ended = false;
 		try {
-			const response = await within((this.#fetch ?? fetch)(url, { method, headers, body, redirect: "error", signal: controller.signal }));
+			const response = await within((this.#fetch ?? fetch)(url, { method, headers, body, redirect: "manual", signal: controller.signal }));
 			if (!response.ok) throw errorOf(await replyOf(response));
 			if (!response.body) throw new CutProError("STREAM_INTERRUPTED", 0);
 			const reader = response.body.getReader();
@@ -614,7 +614,7 @@ export async function proxy(request: Request, options: ProxyOptions = {}): Promi
 		const value = request.headers.get(name);
 		if (value) headers.set(name, value);
 	}
-	const upstream = await (options.fetch ?? fetch)(target, { method: request.method, headers, body, redirect: "error", signal: request.signal });
+	const upstream = await (options.fetch ?? fetch)(target, { method: request.method, headers, body, redirect: "manual", signal: request.signal });
 	return new Response(upstream.body, {
 		status: upstream.status,
 		headers: { "Content-Type": upstream.headers.get("content-type") ?? "application/json", "Cache-Control": "no-store" },

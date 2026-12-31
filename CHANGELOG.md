@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 (2026-12-31)
+
+- Fixed API calls, streaming and `proxy` on Cloudflare Workers, which does not accept the `redirect: "error"` option the SDK was sending.
+- Redirects are still not followed: client calls that receive one now fail with `CutProError`, and `proxy` returns the redirect status without a `Location` header.
+- Every release is now tested on Node 20, 22 and 24, Bun, Deno, Cloudflare Workers and Vercel Edge.
+
 ## 0.6.0 (2026-12-31)
 
 - **Breaking:** the `cutpro` command line is no longer part of `@cutpro/sdk`, so installing the package no longer adds the `cutpro` command and `npx @cutpro/sdk <command>` no longer works. If you use it in scripts or coding agents, switch to the [`cutpro` CLI](https://github.com/getcutpro/cli).

@@ -1,6 +1,6 @@
 {
 	"name": "@cutpro/sdk",
-	"version": "0.6.0",
+	"version": "0.6.1",
 	"description": "Cut.Pro API client: clip long videos, post to social networks, and generate with Seedance, Wan, Kling, Veo, Nano Banana, Seedream, GPT Image and Gemini TTS, all with one key",
 	"license": "MIT",
 	"author": "Cut.Pro",
@@ -64,10 +64,14 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"test": "bun test src",
 		"test:node": "node --test test/node.mjs",
-		"prepublishOnly": "bun run typecheck && bun run test && bun run build && bun run test:node"
+		"prepublishOnly": "bun run typecheck && bun run test && bun run build && bun run test:node && bun run test:runtimes",
+		"test:runtimes": "node test/runtimes.mjs node bun deno workers edge"
 	},
 	"devDependencies": {
 		"@types/bun": "1.4.4",
-		"typescript": "7.0.2"
+		"deno": "2.9.10",
+		"edge-runtime": "4.0.1",
+		"typescript": "7.0.2",
+		"workerd": "1.20261229.1"
 	}
 }

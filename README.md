@@ -6,7 +6,7 @@ One API key for video, image and voice models: Seedance 2.5, Wan 3, Kling O3, Ve
 
 The same key runs the rest of Cut.Pro: clips from long videos and lives, renders, posts to social networks, analytics and more, [one typed method per route](#the-whole-api).
 
-Typed, zero dependencies, 7 KB minified and gzipped, one ES module on native `fetch` and Web Crypto. Built and tested with Bun; runs on Bun, Node 20.3+, Deno, Cloudflare Workers, Vercel Edge and in the browser through your own server.
+Typed, zero dependencies, 7 KB minified and gzipped, one ES module on native `fetch` and Web Crypto. Every release is tested on Node 20, 22 and 24, Bun, Deno, Cloudflare Workers and Vercel Edge, and it runs in the browser through your own server.
 
 ```bash
 bun add @cutpro/sdk
